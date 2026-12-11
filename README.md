@@ -4,13 +4,30 @@
 
 ## 简介
 
-本项目旨在把「对话」变成数据查询与分析入口：用户用自然语言提问，Agent 负责理解意图、生成并执行查询、汇总结果并给出可读的结论。
+本项目把「对话」变成数据查询与分析入口：用户上传数据文件，用自然语言提问，Agent 负责理解意图、生成并执行分析代码、汇总结果并给出可读的结论。
 
-## 状态
+## P0 功能范围
 
-仓库初始化中，功能代码待补充。
+- **网页版**：纯 HTML/CSS/JavaScript 前端 + Python FastAPI 后端（单端口托管，无 CORS）。
+- **数据处理**：Pandas 处理一维 / 二维数据；支持上传 `.csv` / `.tsv` / `.txt` / `.json` / `.jsonl` / `.ndjson` / `.xlsx`。
+  - 文本表格：UTF-8（含 BOM）/ GB18030 / UTF-16 自动解码；首选分隔符解析不出多列时自动嗅探逗号、分号、制表符、管道。
+  - JSON：记录数组、二维数组、列字典、一维数组四种形态，另支持 `{"data": [...]}` 单键包装（自动展平）与 JSON Lines。
+  - Excel：读取第一个工作表，多工作表时在上传结果里提示其余工作表名。
+  - 类型保真：日期、时间差、类别、可空整数等 JSON 承载不了的 dtype 会随数据一起传给沙箱并还原，模型代码可直接用 `.dt` / `.cat`。
+- **对话式分析**：大模型根据数据 schema 生成 Pandas 代码 → 受限沙箱执行 → 模型基于执行结果输出中文结论 + 数据表格。代码报错时自动带 traceback 重试一次。
+- **数据可视化**：支持 matplotlib / seaborn 绘制二维图表（柱状图、折线图、散点图、直方图、箱线图、热力图等）。模型代码画的图在沙箱内自动捕获为 PNG（Agg 后端、中文字体已配置），以图表卡片内嵌在回答中展示；每张图右上角有下载按钮（`/api/charts/{id}` 提供 PNG）。
+- **上传入口**：对话框左侧 ➕ 按钮选择文件，已上传数据集以 chip 展示、可移除。
+- **模型接入**：进入页面时用户自行配置（OpenAI 兼容格式：Base URL / API Key / 模型名），保存在浏览器 localStorage，右上角 ⚙️ 可修改。内置 DeepSeek / 通义千问 / OpenAI 服务商快捷选择，点击自动填充 Base URL，模型候选随 URL 联动（仍可手输自定义端点与模型）。
 
-## 环境准备
+## 快速开始
+
+### Windows 一键启动
+
+双击仓库根目录的 `start.bat`（首次运行会自动创建虚拟环境并安装依赖），然后浏览器访问 <http://127.0.0.1:8000>。
+
+> 注意：必须先启动后端服务再访问页面。直接双击 `frontend/index.html`（file:// 协议）无法工作，页面打不开通常也是因为没有正在运行的服务。
+
+### 手动启动（跨平台）
 
 ```bash
 git clone https://github.com/kylin-official/ChatBI-Agent.git
@@ -23,17 +40,69 @@ python -m venv .venv
 # macOS / Linux
 source .venv/bin/activate
 
-pip install -r requirements.txt
+pip install -r backend/requirements.txt
+
+# 在仓库根目录启动（单端口同时提供 API 与前端页面）
+uvicorn backend.main:app --port 8000
+```
+
+打开 <http://127.0.0.1:8000>，首次进入会要求填写模型服务配置（如阿里云 DashScope 兼容模式 `https://dashscope.aliyuncs.com/compatible-mode/v1`），然后上传数据文件并开始提问。
+
+## 自检与验证
+
+```bash
+# 沙箱执行（含图表捕获与 dtype 还原）、数据解析、URL 安全校验
+python -m backend.selfcheck
+
+# Agent 编排链路（规划→执行→总结→重试→兜底，使用内置 mock 模型服务，7 项）
+python -m backend.selfcheck_agent
+
+# 端到端演示服务器：mock 模型 + 真实前后端路由，仅供本机 UI 验收
+python -m backend.e2e_demo   # 打开 http://127.0.0.1:8001
 ```
 
 ## 目录结构
 
 ```
 .
-├── README.md
-└── .gitignore
+├── backend/
+│   ├── main.py           # FastAPI 入口：/api/datasets 上传、/api/chat 对话、/api/charts 图表、静态托管
+│   ├── data_store.py     # 会话级数据集存储与 CSV/JSON 解析
+│   ├── charts.py         # 图表 PNG 内存存储与取回
+│   ├── agent.py          # 规划→沙箱执行→总结 编排（含自动纠错重试）
+│   ├── executor.py       # 受限沙箱：一次性子进程执行模型生成的 Pandas 代码
+│   ├── llm.py            # OpenAI 兼容 /chat/completions 客户端
+│   ├── url_guard.py      # 出站 URL 安全校验（SSRF 防护）
+│   ├── selfcheck.py      # 后端自检
+│   ├── selfcheck_agent.py# Agent 链路自检（mock 模型）
+│   └── e2e_demo.py       # 端到端演示服务器（测试专用）
+├── frontend/
+│   ├── index.html        # 聊天页 + 模型配置弹窗
+│   ├── css/style.css
+│   └── js/app.js
+└── README.md
 ```
+
+## 安全设计
+
+- **出站 URL 校验**：所有发往用户配置模型地址的请求仅允许 `http/https`；发请求前解析 host 并拒绝 localhost、环回、私有、链路本地及保留地址段。**影响**：本机部署的模型服务（如 `http://localhost:11434` 的 Ollama）会被拒绝，P0 需使用公网可达的模型端点。
+- **代码执行沙箱**（best-effort，非对抗级隔离）：模型生成的代码不进入服务进程，而是写入临时脚本以一次性子进程运行（`python -I`），15 秒超时强杀；导入白名单（pandas/numpy/math/statistics/datetime/json/re/itertools/functools/collections/matplotlib/seaborn）；`open/exec/eval` 替换为帧检查存根——用户代码直接调用一律拒绝，库内部调用仅 `open` 限读写沙箱缓存目录、读额外允许 matplotlib 数据目录（MPLCONFIGDIR 重定向到临时目录，随进程销毁）；数据集经 stdin 以 JSON 传入（无 pickle 反序列化），并附带每列 dtype 元数据供子进程还原日期/类别等类型；图表 PNG 回传上限 6 张/次、8MB/张。
+- **上传约束**：仅 `.csv/.tsv/.txt/.json/.jsonl/.ndjson/.xlsx`，单文件 ≤ 20MB，行数 ≤ 20 万；前端渲染统一 HTML 转义，无第三方脚本注入。
+
+## 已知限制（P0）
+
+- 图表仅支持二维静态图（matplotlib/seaborn 默认产物），交互式图表（plotly 等）未纳入。
+- 数据集与图表仅存于服务器内存，重启即失；无多用户隔离与持久化。
+- 沙箱为进程级隔离，不防御蓄意逃逸（如通过对象图遍历取得受限模块引用）。
+- 文本表格默认把首行当表头，无表头文件会丢掉第一行数据；单列文件若每行都含同一分隔符，会被嗅探成多列。
+- Excel 只读第一个工作表；旧版 `.xls` 不支持。
+- 沙箱内时区列会还原为 UTC（原时区名丢失，瞬时时刻不变）；`period` 等无法 JSON 序列化的列降级为字符串。
+
+## 路线图（草案）
+
+- P1：交互式图表、更多文件格式、会话持久化。
+- P2：SQL 直连数据源、多轮中间结果复用、权限与审计。
 
 ## 许可证
 
-待定。
+[MIT](LICENSE)

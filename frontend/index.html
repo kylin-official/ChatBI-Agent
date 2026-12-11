@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>ChatBI 数据式对话分析 Agent</title>
+  <link rel="stylesheet" href="css/style.css?v=20261211a" />
+</head>
+<body>
+  <div id="app">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+    <aside id="sidebar" class="sidebar" aria-label="会话与主题侧边栏">
+      <div class="sidebar-head">
+        <button type="button" id="btn-new-chat" class="new-chat-btn" title="开始一个新会话">
+          <svg class="icon-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 4.5v11M4.5 10h11" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+          </svg>
+          <span>新建分析会话</span>
+        </button>
+        <button type="button" id="btn-sidebar-close" class="sidebar-close-btn" aria-label="关闭侧边栏" title="关闭侧边栏">✕</button>
+      </div>
+      <div class="sidebar-label">历史会话</div>
+      <nav id="history-list" class="history-list scroller" aria-label="历史会话"></nav>
+      <div id="theme-popup" class="theme-popup" role="menu" aria-label="对话主题" hidden></div>
+      <div class="sidebar-foot">
+        <span class="sidebar-foot-hint">对话主题</span>
+        <button type="button" id="btn-theme-menu" class="dots-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-popup" title="切换对话主题">
+          <svg class="icon-svg" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <circle cx="4.5" cy="10" r="1.6" />
+            <circle cx="10" cy="10" r="1.6" />
+            <circle cx="15.5" cy="10" r="1.6" />
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <div id="chat-col" class="chat-col">
+      <header class="topbar">
+        <div class="brand">
+          <button type="button" id="btn-menu" class="menu-btn" aria-label="打开历史会话" aria-expanded="false" aria-controls="sidebar" title="历史会话与主题">
+            <svg class="icon-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+            </svg>
+          </button>
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <rect x="3" y="12" width="4" height="8" rx="1.2" fill="currentColor" opacity="0.65" />
+              <rect x="10" y="7" width="4" height="13" rx="1.2" fill="currentColor" opacity="0.85" />
+              <rect x="17" y="4" width="4" height="16" rx="1.2" fill="currentColor" />
+            </svg>
+          </span>
+          <div class="brand-text">
+            <h1>ChatBI 数据分析助手</h1>
+            <p class="brand-sub">上传 CSV / JSON，用自然语言探索趋势与洞察</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span id="dataset-badge" class="dataset-badge" hidden></span>
+          <button type="button" id="model-label" class="model-label" title="点击修改模型设置">未配置模型</button>
+          <button type="button" id="btn-settings" class="icon-btn" aria-label="模型设置" title="模型设置">
+            <svg class="icon-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M8.3 2.7a1.7 1.7 0 0 1 3.4 0l.2.9a6 6 0 0 1 1.5.9l.9-.3a1.7 1.7 0 0 1 1.7 2.9l-.7.6a6 6 0 0 1 0 1.8l.7.6a1.7 1.7 0 0 1-1.7 2.9l-.9-.3a6 6 0 0 1-1.5.9l-.2.9a1.7 1.7 0 0 1-3.4 0l-.2-.9a6 6 0 0 1-1.5-.9l-.9.3a1.7 1.7 0 0 1-1.7-2.9l.7-.6a6 6 0 0 1 0-1.8l-.7-.6a1.7 1.7 0 0 1 1.7-2.9l.9.3a6 6 0 0 1 1.5-.9l.2-.9Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+              <circle cx="10" cy="10" r="2.3" stroke="currentColor" stroke-width="1.5" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <main id="messages" class="messages scroller"></main>
+
+      <div id="drop-overlay" class="drop-overlay" hidden>
+        <div class="drop-box">
+          <div class="drop-icon" aria-hidden="true">📂</div>
+          <p class="drop-title">松开即可上传数据文件</p>
+          <p class="drop-sub">支持 .csv / .tsv / .txt / .json / .jsonl / .xlsx，单文件最大 20MB</p>
+        </div>
+      </div>
+
+      <footer class="composer">
+        <div class="composer-shell">
+          <div id="chips" class="chips" hidden></div>
+          <div class="input-row">
+            <button type="button" id="btn-add" class="plus-btn" aria-label="上传数据文件（CSV / TSV / TXT / JSON / JSONL / XLSX）" title="上传数据文件（CSV / TSV / TXT / JSON / JSONL / XLSX）">
+              <svg class="icon-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              </svg>
+            </button>
+            <label for="input" class="visually-hidden">输入分析问题</label>
+            <textarea id="input" rows="1" placeholder="描述你想分析的问题…（Enter 发送，Shift+Enter 换行，支持拖拽上传数据文件）"></textarea>
+            <button type="button" id="btn-send" class="send-btn" title="发送">
+              <span>发送</span>
+              <svg class="icon-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M4 10h11.5M11 5.5 15.5 10 11 14.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <input type="file" id="file-input" accept=".csv,.tsv,.txt,.json,.jsonl,.ndjson,.xlsx" multiple hidden />
+      </footer>
+    </div>
+  </div>
+
+  <dialog id="settings-dialog" class="modal-dialog" aria-labelledby="settings-title" closedby="any">
+    <form id="settings-form" class="modal" method="dialog" novalidate>
+      <div class="modal-head">
+        <h2 id="settings-title">模型接入配置</h2>
+        <button type="button" id="btn-close-x" class="modal-x-btn" aria-label="关闭设置" hidden>✕</button>
+      </div>
+      <p class="modal-hint">使用 OpenAI 兼容接口（<code>/v1/chat/completions</code>）。配置仅保存在当前浏览器，请求时随对话发送至模型服务。</p>
+      <div class="provider-row" id="provider-row">
+        <span class="provider-label">快捷选择：</span>
+      </div>
+      <label for="cfg-base-url">Base URL
+        <input id="cfg-base-url" type="url" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" required />
+      </label>
+      <label for="cfg-api-key">API Key
+        <input id="cfg-api-key" type="password" placeholder="sk-…" autocomplete="off" />
+      </label>
+      <label for="cfg-model">模型名称
+        <input id="cfg-model" type="text" list="model-options" placeholder="点击下方「从模型列表选择」，或手动输入任意模型名" required />
+        <datalist id="model-options"></datalist>
+      </label>
+      <div class="model-picker">
+        <button type="button" id="btn-model-toggle" class="model-toggle" aria-expanded="false" aria-controls="model-groups">
+          <span class="chev" aria-hidden="true">▸</span><span id="model-toggle-text">从模型列表选择</span>
+        </button>
+        <div id="model-groups" class="model-groups scroller" hidden></div>
+      </div>
+      <p id="cfg-error" class="modal-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="button" id="btn-close-settings" class="ghost-btn" hidden>取消</button>
+        <button type="submit" id="btn-save-settings" class="primary-btn">保存并继续</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="chart-lightbox" class="lightbox-dialog" aria-label="图表大图预览" closedby="any">
+    <div class="lightbox-box">
+      <div class="lightbox-head">
+        <span id="lightbox-title" class="lightbox-title">分析图表</span>
+        <div class="lightbox-actions">
+          <a id="lightbox-dl" class="chart-dl" href="#" download="chart.png">⬇ 下载原图</a>
+          <button type="button" id="lightbox-close" class="modal-x-btn" aria-label="关闭大图预览">✕</button>
+        </div>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightbox-img" src="" alt="图表放大预览" />
+      </div>
+    </div>
+  </dialog>
+
+  <script src="js/app.js?v=20261211b"></script>
+</body>
+</html>

@@ -27,6 +27,7 @@ secrets.toml
 .streamlit/secrets.toml
 
 # ---- 数据 / 缓存 ----
+backend/data/
 *.db
 *.sqlite
 *.sqlite3
@@ -47,3 +48,8 @@ logs/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ---- 本地工具/会话产物 ----
+.mimosa/
+.qoder-credits/
+.zcode/

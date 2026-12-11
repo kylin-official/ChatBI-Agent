@@ -1,0 +1,260 @@
+"""会话级数据集存储：解析上传的表格/JSON，保留 DataFrame 并生成 schema 摘要。"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pandas as pd
+
+ALLOWED_EXTENSIONS = {".csv", ".tsv", ".txt", ".json", ".jsonl", ".ndjson", ".xlsx"}
+MAX_ROWS = 200_000  # P0 上限，防止超大文件拖垮内存
+
+# 扩展名 -> 首选分隔符；首选解析不出多列时才嗅探其他候选
+_DELIMITED_EXTENSIONS = {".csv": ",", ".tsv": "\t", ".txt": ","}
+_SNIFF_CANDIDATES = (",", ";", "\t", "|")
+_JSONL_EXTENSIONS = {".jsonl", ".ndjson"}
+
+
+class DataParseError(ValueError):
+    pass
+
+
+@dataclass
+class Dataset:
+    dataset_id: str
+    name: str
+    df: pd.DataFrame
+    columns: list[dict] = field(default_factory=list)
+    note: str = ""
+
+    def summary(self) -> dict:
+        return {
+            "dataset_id": self.dataset_id,
+            "name": self.name,
+            "rows": int(self.df.shape[0]),
+            "cols": int(self.df.shape[1]),
+            "columns": self.columns,
+            "note": self.note,
+        }
+
+
+def _describe(df: pd.DataFrame) -> list[dict]:
+    cols = []
+    for col in df.columns:
+        series = df[col].dropna().head(3).tolist()
+        cols.append(
+            {
+                "name": str(col),
+                "dtype": str(df[col].dtype),
+                "samples": [_json_safe(v) for v in series],
+            }
+        )
+    return cols
+
+
+def _json_safe(v):
+    if v is None:
+        return None
+    if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+        return None
+    if isinstance(v, (int, float, str, bool)):
+        return v
+    if hasattr(v, "item"):  # numpy 标量
+        try:
+            return _json_safe(v.item())
+        except Exception:
+            pass
+    return str(v)
+
+
+def _frame_from_json(payload) -> pd.DataFrame:
+    """支持记录数组、二维数组、列字典（对象字典）、一维数组四种 JSON 形态。"""
+    if isinstance(payload, list):
+        if not payload:
+            raise DataParseError("JSON 数组为空。")
+        if all(isinstance(row, list) for row in payload):
+            return pd.DataFrame(payload, columns=[f"c{i}" for i in range(len(payload[0]))])
+        if all(isinstance(row, dict) for row in payload):
+            return pd.json_normalize(payload)
+        if all(not isinstance(row, (dict, list)) for row in payload):
+            return pd.DataFrame({"value": payload})  # 一维数组
+        raise DataParseError("JSON 数组元素类型不一致，仅支持对象数组、二维数组或一维标量数组。")
+    if isinstance(payload, dict):
+        values = list(payload.values())
+        # {"data": [{...}, ...]} 包装必须先于列字典判断：单键字典的值也是 list，
+        # 落到列字典分支会被解析成 1 列 object。
+        if len(payload) == 1 and values[0] and all(isinstance(r, dict) for r in values[0]):
+            return pd.json_normalize(values[0])
+        if values and all(isinstance(v, list) for v in values):
+            return pd.DataFrame(payload)  # 列字典
+        try:
+            return pd.json_normalize(payload)
+        except Exception as exc:
+            raise DataParseError(f"无法把该 JSON 对象解析成二维表：{exc}") from exc
+    raise DataParseError("仅支持以数组或对象为根节点的 JSON 数据。")
+
+
+def _decode_text(raw: bytes) -> str:
+    """尝试 UTF-8 (含 BOM) / GB18030 / UTF-16 解码，兼容 Windows Excel 导出。"""
+    for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise DataParseError("无法识别文件编码（已尝试 UTF-8 / GB18030 / UTF-16）。")
+
+
+def _probe_fields(text: str, sep: str, limit: int = 50) -> int | None:
+    """统计该分隔符下的列数；前若干行字段数不一致时返回 None（说明不是这个分隔符）。"""
+    try:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=sep)
+        counts = [len(row) for _, row in zip(range(limit), reader) if row]
+    except csv.Error:
+        return None
+    if not counts or len(set(counts)) != 1:
+        return None
+    return counts[0]
+
+
+def _pick_separator(text: str, preferred: str) -> str:
+    """首选分隔符解析出多列就直接用它，只有单列（或字段数不齐）才嗅探其他候选。
+
+    这样「逗号分隔但字段内含分号」的文件不会被误判成分号分隔。
+    """
+    best, best_n = preferred, _probe_fields(text, preferred) or 1
+    if best_n > 1:
+        return best
+    for sep in _SNIFF_CANDIDATES:
+        if sep == preferred:
+            continue
+        n = _probe_fields(text, sep)
+        if n and n > best_n:
+            best, best_n = sep, n
+    return best
+
+
+def _read_delimited(raw: bytes, preferred: str) -> pd.DataFrame:
+    text = _decode_text(raw)
+    return pd.read_csv(io.StringIO(text, newline=""), sep=_pick_separator(text, preferred))
+
+
+def _read_jsonl(raw: bytes) -> list:
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise DataParseError(f"JSON Lines 必须是 UTF-8 编码：{exc}") from exc
+    records = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise DataParseError(f"第 {lineno} 行不是合法 JSON：{exc}") from exc
+    if not records:
+        raise DataParseError("JSON Lines 文件没有任何记录。")
+    return records
+
+
+def _read_excel(raw: bytes) -> tuple[pd.DataFrame, str]:
+    try:
+        import openpyxl  # noqa: F401
+    except ImportError as exc:
+        raise DataParseError("解析 .xlsx 需要 openpyxl 依赖，请先执行 pip install openpyxl。") from exc
+    book = pd.ExcelFile(io.BytesIO(raw), engine="openpyxl")
+    try:
+        sheets = list(book.sheet_names)
+        df = book.parse(sheet_name=sheets[0])
+    finally:
+        book.close()
+    note = ""
+    if len(sheets) > 1:
+        note = (f"工作簿含 {len(sheets)} 个工作表，已读取第一个「{sheets[0]}」；"
+                f"其余未读取：{'、'.join(sheets[1:])}。")
+    return df, note
+
+
+def parse_upload_detailed(filename: str, raw: bytes) -> tuple[pd.DataFrame, str]:
+    """解析上传文件，返回 (DataFrame, 提示信息)。提示信息目前用于多工作表说明。"""
+    suffix = Path(filename).suffix.lower()
+    note = ""
+    if suffix in _DELIMITED_EXTENSIONS:
+        try:
+            df = _read_delimited(raw, _DELIMITED_EXTENSIONS[suffix])
+        except DataParseError:
+            raise
+        except Exception as exc:
+            raise DataParseError(f"{suffix} 解析失败：{exc}") from exc
+    elif suffix == ".json":
+        try:
+            payload = json.loads(raw.decode("utf-8-sig"))
+        except Exception as exc:
+            raise DataParseError(f"JSON 解析失败：{exc}") from exc
+        try:
+            df = _frame_from_json(payload)
+        except DataParseError:
+            raise
+        except Exception as exc:
+            raise DataParseError(f"JSON 转表格失败：{exc}") from exc
+    elif suffix in _JSONL_EXTENSIONS:
+        try:
+            df = _frame_from_json(_read_jsonl(raw))
+        except DataParseError:
+            raise
+        except Exception as exc:
+            raise DataParseError(f"JSON Lines 转表格失败：{exc}") from exc
+    elif suffix == ".xlsx":
+        try:
+            df, note = _read_excel(raw)
+        except DataParseError:
+            raise
+        except Exception as exc:
+            raise DataParseError(f"Excel 解析失败：{exc}") from exc
+    else:
+        raise DataParseError(f"不支持的文件类型，仅支持 {sorted(ALLOWED_EXTENSIONS)}。")
+
+    if df.empty:
+        raise DataParseError("解析结果为空表。")
+    if len(df) > MAX_ROWS:
+        raise DataParseError(f"数据行数超过 P0 上限 {MAX_ROWS}，请先聚合或拆分。")
+    return df, note
+
+
+def parse_upload(filename: str, raw: bytes) -> pd.DataFrame:
+    return parse_upload_detailed(filename, raw)[0]
+
+
+class DatasetStore:
+    def __init__(self) -> None:
+        self._sessions: dict[str, dict[str, Dataset]] = {}
+
+    def add(self, session_id: str, filename: str, raw: bytes) -> Dataset:
+        df, note = parse_upload_detailed(filename, raw)
+        dataset = Dataset(
+            dataset_id=uuid.uuid4().hex[:12],
+            name=filename,
+            df=df,
+            columns=_describe(df),
+            note=note,
+        )
+        self._sessions.setdefault(session_id, {})[dataset.dataset_id] = dataset
+        return dataset
+
+    def get(self, session_id: str, dataset_id: str) -> Dataset | None:
+        return self._sessions.get(session_id, {}).get(dataset_id)
+
+    def list(self, session_id: str) -> list[dict]:
+        return [ds.summary() for ds in self._sessions.get(session_id, {}).values()]
+
+    def remove(self, session_id: str, dataset_id: str) -> bool:
+        return self._sessions.get(session_id, {}).pop(dataset_id, None) is not None
+
+    def clear_session(self, session_id: str) -> None:
+        self._sessions.pop(session_id, None)
+
+
+store = DatasetStore()
