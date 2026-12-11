@@ -13,6 +13,10 @@ import pandas as pd
 ALLOWED_EXTENSIONS = {".csv", ".tsv", ".txt", ".json", ".jsonl", ".ndjson", ".xlsx"}
 MAX_ROWS = 200_000  # P0 上限，防止超大文件拖垮内存
 
+_SAMPLES = 3
+_MAX_ENUM_VALUES = 20  # 唯一值不超过该数时，把全部取值告诉模型
+_TOP_VALUES = 5
+
 # 扩展名 -> 首选分隔符；首选解析不出多列时才嗅探其他候选
 _DELIMITED_EXTENSIONS = {".csv": ",", ".tsv": "\t", ".txt": ","}
 _SNIFF_CANDIDATES = (",", ";", "\t", "|")
@@ -30,6 +34,7 @@ class Dataset:
     df: pd.DataFrame
     columns: list[dict] = field(default_factory=list)
     note: str = ""
+    payload: str | None = None  # 传给沙箱的 JSON 缓存，同一数据集多轮复用
 
     def summary(self) -> dict:
         return {
@@ -43,16 +48,35 @@ class Dataset:
 
 
 def _describe(df: pd.DataFrame) -> list[dict]:
+    """生成列画像：dtype、缺失数、唯一值数、取值范围/枚举/高频取值。
+
+    模型只看得到 schema，看不到数据本身；不给取值范围和枚举值时，它只能靠猜列名
+    和取值大小写，这是生成代码报错的主要来源之一。
+    """
     cols = []
     for col in df.columns:
-        series = df[col].dropna().head(3).tolist()
-        cols.append(
-            {
-                "name": str(col),
-                "dtype": str(df[col].dtype),
-                "samples": [_json_safe(v) for v in series],
-            }
-        )
+        series = df[col]
+        nulls = int(series.isna().sum())
+        nunique = int(series.nunique(dropna=True))
+        info = {
+            "name": str(col),
+            "dtype": str(series.dtype),
+            "nulls": nulls,
+            "nunique": nunique,
+            "samples": [_json_safe(v) for v in series.dropna().head(_SAMPLES).tolist()],
+        }
+        if nunique:
+            if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+                info["min"] = _json_safe(series.min())
+                info["max"] = _json_safe(series.max())
+            elif pd.api.types.is_datetime64_any_dtype(series):
+                info["min"] = _json_safe(series.min())
+                info["max"] = _json_safe(series.max())
+            elif nunique <= _MAX_ENUM_VALUES:
+                info["values"] = sorted({str(v) for v in series.dropna().unique().tolist()})
+            else:
+                info["top"] = [str(v) for v in series.value_counts().head(_TOP_VALUES).index.tolist()]
+        cols.append(info)
     return cols
 
 

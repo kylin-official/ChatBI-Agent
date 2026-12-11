@@ -6,11 +6,12 @@ import re
 from dataclasses import dataclass
 
 from backend.data_store import Dataset
-from backend.executor import run_in_sandbox
-from backend.llm import LLMError, ModelConfig, chat_completion
+from backend.executor import dump_frame, run_in_sandbox
+from backend.llm import LLMError, ModelConfig, chat_completion, stream_chat_completion
 
 MAX_HISTORY_MESSAGES = 12
 SUMMARY_RESULT_CHAR_LIMIT = 3000
+MAX_BRIEF_COLUMNS = 60  # 超宽表只展开前 N 列画像，避免 prompt 膨胀
 
 PLANNER_SYSTEM = """你是 ChatBI 数据分析 Agent。你会看到用户已上传数据集的结构信息，
 可用变量为 df_1、df_2…（均为 pandas DataFrame）。
@@ -26,7 +27,8 @@ code 的硬性要求：
 - 支持库仅限 pandas/numpy/math/statistics/datetime/json/re/itertools/functools/collections/matplotlib/seaborn，
   禁止读写文件、网络、系统调用；
 - 必须把最终要展示/分析的对象（DataFrame / Series / 数值 / 字典 / 列表）赋给变量 result；
-- 列名、取值大小写必须与 schema 完全一致；
+- 列名、取值大小写必须与 schema 完全一致；schema 里给出的「取值」是真实存在的枚举值，
+  直接使用，不要臆造其它取值；
 - 代码尽量简短（30 行以内），结果行数较多时用 head(100) 截断。
 
 数据可视化（二维图表）：
@@ -68,16 +70,42 @@ class PreparedData:
     def sandbox_vars(self) -> dict[str, object]:
         return {f"df_{i + 1}": ds.df for i, ds in enumerate(self.datasets)}
 
+    def payload(self) -> str:
+        """各数据集合并后的沙箱输入 JSON；单表只序列化一次，之后多轮直接拼接复用。"""
+        parts = []
+        for i, ds in enumerate(self.datasets, start=1):
+            if ds.payload is None:
+                ds.payload = dump_frame(ds.df)
+            parts.append(f'"df_{i}": {ds.payload}')
+        return "{" + ", ".join(parts) + "}"
+
     def brief(self) -> str:
         if not self.datasets:
             return "（当前没有已上传的数据集）"
         lines = []
         for i, ds in enumerate(self.datasets, start=1):
-            cols = ", ".join(
-                f"{c['name']}({c['dtype']}, 例: {c['samples']})" for c in ds.columns
-            )
-            lines.append(f"- df_{i} = 文件「{ds.name}」，{ds.df.shape[0]} 行 × {ds.df.shape[1]} 列；列：{cols}")
+            lines.append(f"- df_{i} = 文件「{ds.name}」，{ds.df.shape[0]} 行 × {ds.df.shape[1]} 列")
+            shown = ds.columns[:MAX_BRIEF_COLUMNS]
+            lines.extend("  - " + _describe_column(c) for c in shown)
+            if len(ds.columns) > len(shown):
+                lines.append(f"  - …其余 {len(ds.columns) - len(shown)} 列未展开")
         return "\n".join(lines)
+
+
+def _describe_column(col: dict) -> str:
+    parts = [f"{col['name']}({col['dtype']}", f"唯一值 {col.get('nunique', '?')}",
+             f"缺失 {col.get('nulls', '?')}"]
+    if "values" in col:
+        parts.append("取值: " + "/".join(col["values"]))
+    elif "top" in col:
+        parts.append("高频取值: " + "/".join(col["top"]))
+    elif "min" in col:
+        parts.append(f"范围 {col['min']}~{col['max']}")
+    else:
+        samples = [str(v) for v in col.get("samples") or []]
+        if samples:
+            parts.append("例: " + "/".join(samples))
+    return ", ".join(parts) + ")"
 
 
 def _clean_json_text(raw: str) -> str:
@@ -135,25 +163,26 @@ def _result_for_summary(out: dict) -> str:
     return text[:SUMMARY_RESULT_CHAR_LIMIT] or "（结果为空）"
 
 
-async def run_chat(cfg: ModelConfig, prep: PreparedData, question: str,
-                   history: list[dict], *, with_result: bool = False) -> dict:
-    """一次对话回合。返回 {answer, table|null, charts|null, code|null, error|null}。
-
-    with_result=True 时额外返回 result（沙箱结构化输出）与 attempts（代码执行次数），
-    供评测使用；HTTP 接口不传该参数，响应结构保持不变。
-    """
+async def _plan(cfg: ModelConfig, prep: PreparedData, question: str,
+                history: list[dict]) -> tuple[dict, list[dict]]:
     messages = _plan_messages(prep, history, question)
-    plan = parse_plan(await chat_completion(cfg, messages))
+    return parse_plan(await chat_completion(cfg, messages)), messages
 
+
+async def _execute(cfg: ModelConfig, prep: PreparedData, messages: list[dict],
+                   plan: dict) -> tuple[str, dict, int, dict | None]:
+    """执行 plan 里的代码，失败时带报错重试一次。
+
+    返回 (code, executed, attempts, early)；early 非 None 表示这一轮直接给文字回答。
+    """
     if plan.get("mode") != "code":
-        return {"answer": plan.get("answer", "").strip() or "模型没有给出有效回答。",
-                "table": None, "charts": None, "code": None, "error": None}
+        return "", {}, 0, {"answer": plan.get("answer", "").strip() or "模型没有给出有效回答。",
+                           "table": None, "charts": None, "code": None, "error": None}
 
     code = plan.get("code") or ""
     attempts = 1
-    executed = run_in_sandbox(code, prep.sandbox_vars())
+    executed = run_in_sandbox(code, prep.sandbox_vars(), prep.payload())
     if not executed.get("ok") and executed.get("error"):
-        # 自动纠错重试一次：把报错回喂给模型
         retry_messages = messages + [
             {"role": "assistant", "content": json.dumps(plan, ensure_ascii=False)},
             {"role": "user", "content": "代码执行失败：\n" + str(executed["error"])[:1500]
@@ -163,31 +192,85 @@ async def run_chat(cfg: ModelConfig, prep: PreparedData, question: str,
         if plan2.get("mode") == "code":
             code = plan2.get("code") or code
             attempts = 2
-            executed = run_in_sandbox(code, prep.sandbox_vars())
+            executed = run_in_sandbox(code, prep.sandbox_vars(), prep.payload())
         elif plan2.get("mode") == "answer" and (plan2.get("answer") or "").strip():
-            return {"answer": plan2["answer"].strip(),
-                    "table": None, "charts": None, "code": None, "error": None}
+            return code, executed, attempts, {"answer": plan2["answer"].strip(),
+                                              "table": None, "charts": None, "code": None, "error": None}
+    return code, executed, attempts, None
 
-    if not executed.get("ok"):
-        detail = str(executed.get("error") or "未知错误")[:800]
-        safe_detail = detail.replace("\n", " ").replace("`", "'")[:400]
-        return {"answer": "我尝试用代码计算但执行失败，请换个问法或检查数据。\n\n失败原因：\n`"
-                + safe_detail + "`",
-                "table": None, "charts": None, "code": code, "error": detail}
 
-    charts = executed.get("charts") or None
+def _failure_reply(code: str, executed: dict) -> dict:
+    detail = str(executed.get("error") or "未知错误")[:800]
+    safe_detail = detail.replace("\n", " ").replace("`", "'")[:400]
+    return {"answer": "我尝试用代码计算但执行失败，请换个问法或检查数据。\n\n失败原因：\n`"
+            + safe_detail + "`",
+            "table": None, "charts": None, "code": code, "error": detail}
+
+
+def _summary_messages(prep: PreparedData, question: str, executed: dict,
+                      charts: list | None) -> list[dict]:
     result_text = _result_for_summary(executed)
     if charts:
         result_text += f"\n\n（本次同时生成了 {len(charts)} 张图表，将直接展示给用户，你的结论可引用图中趋势但不要重复罗列数据）"
-    summary_messages = [
+    return [
         {"role": "system", "content": SUMMARY_SYSTEM},
         {"role": "user", "content":
             f"问题：{question}\n所用数据：\n{prep.brief()}\n\n执行结果：\n{result_text}"},
     ]
-    answer = await chat_completion(cfg, summary_messages)
+
+
+async def run_chat(cfg: ModelConfig, prep: PreparedData, question: str,
+                   history: list[dict], *, with_result: bool = False) -> dict:
+    """一次对话回合。返回 {answer, table|null, charts|null, code|null, error|null}。
+
+    with_result=True 时额外返回 result（沙箱结构化输出）与 attempts（代码执行次数），
+    供评测使用；HTTP 接口不传该参数，响应结构保持不变。
+    """
+    plan, messages = await _plan(cfg, prep, question, history)
+    code, executed, attempts, early = await _execute(cfg, prep, messages, plan)
+    if early is not None:
+        return early
+    if not executed.get("ok"):
+        return _failure_reply(code, executed)
+
+    charts = executed.get("charts") or None
+    answer = await chat_completion(cfg, _summary_messages(prep, question, executed, charts))
     out = {"answer": answer.strip(), "table": executed.get("table"),
            "charts": charts, "code": code, "error": None}
     if with_result:
         out["result"] = executed
         out["attempts"] = attempts
     return out
+
+
+async def run_chat_stream(cfg: ModelConfig, prep: PreparedData, question: str,
+                          history: list[dict]):
+    """run_chat 的流式版本，依次产出事件：
+
+    plan（思路+代码）→ result（表格/图表）→ delta（结论增量）→ done（整轮结果）。
+    """
+    plan, messages = await _plan(cfg, prep, question, history)
+    if plan.get("mode") == "code":
+        yield {"type": "plan", "reason": str(plan.get("reason") or "").strip(),
+               "code": plan.get("code") or ""}
+
+    code, executed, attempts, early = await _execute(cfg, prep, messages, plan)
+    if early is not None:
+        yield {"type": "delta", "text": early["answer"]}
+        yield {"type": "done", **early}
+        return
+    if not executed.get("ok"):
+        reply = _failure_reply(code, executed)
+        yield {"type": "delta", "text": reply["answer"]}
+        yield {"type": "done", **reply}
+        return
+
+    charts = executed.get("charts") or None
+    yield {"type": "result", "table": executed.get("table"), "charts": charts or []}
+
+    parts: list[str] = []
+    async for delta in stream_chat_completion(cfg, _summary_messages(prep, question, executed, charts)):
+        parts.append(delta)
+        yield {"type": "delta", "text": delta}
+    yield {"type": "done", "answer": "".join(parts).strip(), "table": executed.get("table"),
+           "charts": charts, "code": code, "error": None, "attempts": attempts}

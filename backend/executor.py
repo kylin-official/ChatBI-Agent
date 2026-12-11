@@ -291,24 +291,28 @@ def _json_serializable(df):
     return out
 
 
-def _dumps_tables(datasets: dict[str, object]) -> str:
-    """DataFrame -> {var: {"columns": [...], "data": [[...]], "dtypes": [...]}}，仅用 JSON。
+def dump_frame(df) -> str:
+    """单个 DataFrame -> {"columns": [...], "data": [[...]], "dtypes": [...]} 的 JSON 字符串。
 
     dtypes 与 columns 按位置对齐，供子进程还原 JSON 无法承载的 dtype（日期/类别/可空类型）。
     """
-    tables = {}
-    for name, df in datasets.items():
-        safe = _json_serializable(df)
-        split = json.loads(safe.to_json(orient="split", date_format="iso"))
-        tables[name] = {
-            "columns": [str(c) for c in split["columns"]],
-            "data": split["data"],
-            "dtypes": [str(safe.iloc[:, i].dtype) for i in range(safe.shape[1])],
-        }
-    return json.dumps(tables, ensure_ascii=True)
+    safe = _json_serializable(df)
+    split = json.loads(safe.to_json(orient="split", date_format="iso"))
+    return json.dumps({
+        "columns": [str(c) for c in split["columns"]],
+        "data": split["data"],
+        "dtypes": [str(safe.iloc[:, i].dtype) for i in range(safe.shape[1])],
+    }, ensure_ascii=True)
+
+
+def dumps_tables(datasets: dict[str, object]) -> str:
+    """{变量名: DataFrame} -> 子进程 stdin 需要的整段 JSON。"""
+    return "{" + ", ".join(f"{json.dumps(name)}: {dump_frame(df)}"
+                           for name, df in datasets.items()) + "}"
 
 
 _MPL_DATA_PATH: str | None = None
+_MPL_CACHE_DIR = Path(__file__).resolve().parent / "data" / "mplcache"
 
 
 def _mpl_data_path() -> str:
@@ -321,16 +325,28 @@ def _mpl_data_path() -> str:
     return _MPL_DATA_PATH
 
 
-def run_in_sandbox(code: str, datasets: dict[str, object]) -> dict:
+def _mpl_cache_dir() -> str:
+    """matplotlib 字体缓存目录，跨执行复用。
+
+    每次执行都新建缓存目录时，matplotlib 要重建字体索引（实测每轮多花约 0.6s）。
+    放在项目 data 目录下而不是系统临时目录，避免临时目录被他人预占。
+    """
+    _MPL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return str(_MPL_CACHE_DIR.resolve())
+
+
+def run_in_sandbox(code: str, datasets: dict[str, object],
+                   payload: str | None = None) -> dict:
     """在一次性子进程中运行代码。
 
     datasets: {变量名: DataFrame}，变量名注入子脚本全局命名空间。
+    payload: dumps_tables 产出的整段 JSON，传入时跳过重复序列化（同一数据集多轮复用）。
     返回 {ok, kind?, table?/value?, stdout, error?}。
     """
     tmp = tempfile.mkdtemp(prefix="chatbi-sandbox-")
     try:
         script_path = _script_path_in(tmp)
-        cache_dir = str((script_path.parent / "mplcache").resolve())
+        cache_dir = _mpl_cache_dir()
         preamble = (_SANDBOX_PREAMBLE
                     .replace("__CACHE_DIR__", json.dumps(cache_dir))
                     .replace("__READ_ROOTS__", json.dumps([cache_dir, _mpl_data_path()])))
@@ -345,7 +361,7 @@ def run_in_sandbox(code: str, datasets: dict[str, object]) -> dict:
             # -X utf8 而非依赖 PYTHONIOENCODING：-I 隐含 -E，会忽略环境变量
             proc = subprocess.run(
                 [sys.executable, "-X", "utf8", "-I", str(script_path)],
-                input=_dumps_tables(datasets),
+                input=payload if payload is not None else dumps_tables(datasets),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

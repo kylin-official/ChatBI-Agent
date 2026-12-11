@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -17,7 +18,6 @@ from backend.charts import delete_chart, get_chart
 from backend.data_store import ALLOWED_EXTENSIONS, DataParseError, store
 from backend.history_store import fallback_title, history_store
 from backend.llm import LLMError, ModelConfig, chat_completion  # noqa: F401  (re-export)
-from backend.url_guard import UnsafeURLError
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20MB
 TITLE_WAIT_SECONDS = 30
@@ -122,8 +122,13 @@ async def chart_png(chart_id: str) -> Response:
 
 
 # ---------- 对话 ----------
+def _sse(event: dict) -> str:
+    return "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+
+
 @app.post("/api/chat")
-async def chat(req: ChatRequest) -> dict:
+async def chat(req: ChatRequest) -> StreamingResponse:
+    """流式对话：SSE 事件依次为 plan / result / delta / done（可选 title，异常为 error）。"""
     session_id = req.session_id.strip()
     if not session_id:
         raise HTTPException(status_code=400, detail="缺少 session_id。")
@@ -150,44 +155,37 @@ async def chat(req: ChatRequest) -> dict:
     history_store.ensure_session(session_id, fallback_title(question))
     title_task = asyncio.create_task(agent.generate_title(cfg, question)) if first_turn else None
 
-    try:
-        result = await agent.run_chat(cfg, prep, question, req.history)
-    except LLMError as exc:
-        if title_task is not None:
-            title_task.cancel()
-            try:
-                await title_task
-            except BaseException:
-                pass
-        status = 400 if isinstance(exc.__cause__, UnsafeURLError) else 502
-        raise HTTPException(status_code=status, detail=str(exc)) from exc
-    except Exception:
-        if title_task is not None:
-            title_task.cancel()
-            try:
-                await title_task
-            except BaseException:
-                pass
-        raise
-
-    history_store.append_message(session_id, "user", question)
-    history_store.append_message(
-        session_id, "assistant", result.get("answer") or "",
-        meta={"table": result.get("table"), "charts": result.get("charts"),
-              "code": result.get("code")})
-
-    title = ""
-    if title_task is not None:
+    async def event_stream():
         try:
-            title = await asyncio.wait_for(title_task, timeout=TITLE_WAIT_SECONDS)
-        except Exception:  # 标题生成失败仅保留兜底标题，不影响本轮回答
-            title = ""
-        if title:
-            history_store.set_title(session_id, title)
+            async for event in agent.run_chat_stream(cfg, prep, question, req.history):
+                if event["type"] == "done":
+                    history_store.append_message(session_id, "user", question)
+                    history_store.append_message(
+                        session_id, "assistant", event.get("answer") or "",
+                        meta={"table": event.get("table"), "charts": event.get("charts"),
+                              "code": event.get("code")})
+                    event["session_id"] = session_id
+                    event["first_turn"] = first_turn
+                yield _sse(event)
+            if title_task is not None:
+                try:
+                    title = await asyncio.wait_for(title_task, timeout=TITLE_WAIT_SECONDS)
+                except Exception:  # 标题生成失败仅保留兜底标题，不影响本轮回答
+                    title = ""
+                if title:
+                    history_store.set_title(session_id, title)
+                    yield _sse({"type": "title", "title": title, "session_id": session_id})
+        except LLMError as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+        except Exception as exc:  # 兜底：流已开启，不能再改 HTTP 状态码
+            yield _sse({"type": "error", "message": f"服务端错误：{exc}"})
+        finally:
+            if title_task is not None and not title_task.done():
+                title_task.cancel()
 
-    head = history_store.get_session(session_id)
-    return {**result, "session_id": session_id,
-            "title": (head or {}).get("title", ""), "first_turn": first_turn}
+    return StreamingResponse(
+        event_stream(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"

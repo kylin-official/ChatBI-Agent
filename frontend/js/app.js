@@ -100,9 +100,6 @@
         <span class="cap-pill">自动生成可视化图表</span>
         <span class="cap-pill">报错自动纠错重试</span>
       </div>
-      <p class="welcome-desc">
-        点击输入框左侧 <strong>＋</strong>（或直接拖拽文件到页面）上传 <code>.csv</code> / <code>.tsv</code> / <code>.txt</code> / <code>.json</code> / <code>.jsonl</code> / <code>.xlsx</code> 数据，然后点击下方示例或直接提问：
-      </p>
       <div class="welcome-prompts">
         <button type="button" class="prompt-card" data-prompt="各城市的销售额排名是什么？请画一张柱状图">
           <span class="prompt-card-tag">排名对比</span>
@@ -909,7 +906,7 @@
       '<span class="typing"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span>正在分析数据并生成结果…</span></span>');
 
     try {
-      const res = await api('/api/chat', {
+      const resp = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -920,9 +917,64 @@
           dataset_ids: datasets.map((d) => d.dataset_id),
         }),
       });
-      typing.innerHTML = renderAgentResult(res);
+      if (!resp.ok) {
+        let detail = 'HTTP ' + resp.status;
+        try {
+          detail = (await resp.json()).detail || detail;
+        } catch { /* 保留默认 */ }
+        throw new Error(detail);
+      }
+
+      const statusEl = document.createElement('div');
+      statusEl.className = 'stream-status';
+      statusEl.textContent = '正在生成分析代码…';
+      const answerEl = document.createElement('div');
+      const extrasEl = document.createElement('div');
+      typing.innerHTML = '';
+      typing.append(statusEl, answerEl, extrasEl);
+
+      let answer = '';
+      let final = null;
+      const handleEvent = (ev) => {
+        if (ev.type === 'plan') {
+          statusEl.textContent = ev.reason ? '思路：' + ev.reason : '正在执行代码…';
+        } else if (ev.type === 'result') {
+          statusEl.textContent = '已得到结果，正在生成结论…';
+          extrasEl.innerHTML = renderCharts(ev.charts) + (ev.table ? renderTable(ev.table) : '');
+          scrollMessagesToBottom();
+        } else if (ev.type === 'delta') {
+          answer += ev.text;
+          answerEl.innerHTML = mdLite(answer);
+          scrollMessagesToBottom();
+        } else if (ev.type === 'done') {
+          final = ev;
+        } else if (ev.type === 'title') {
+          refreshSessionList();
+        } else if (ev.type === 'error') {
+          throw new Error(ev.message);
+        }
+      };
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sep = buffer.indexOf('\n\n');
+        while (sep >= 0) {
+          const line = buffer.slice(0, sep).split('\n').find((l) => l.startsWith('data:'));
+          buffer = buffer.slice(sep + 2);
+          if (line) handleEvent(JSON.parse(line.slice(5).trim()));
+          sep = buffer.indexOf('\n\n');
+        }
+      }
+
+      if (!final) throw new Error('连接中断，没有收到完整结果。');
+      typing.innerHTML = renderAgentResult(final);
       history.push({ role: 'user', content: question });
-      history.push({ role: 'assistant', content: res.answer || '' });
+      history.push({ role: 'assistant', content: final.answer || '' });
       refreshSessionList();
     } catch (e) {
       const msgEl = typing.closest('.msg');

@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 import httpx
@@ -79,3 +81,40 @@ async def chat_completion(cfg: ModelConfig, messages: list[dict],
     if not isinstance(content, str) or not content.strip():
         raise LLMError("模型返回了空内容。")
     return content
+
+
+async def stream_chat_completion(cfg: ModelConfig, messages: list[dict],
+                                 temperature: float = 0.1) -> AsyncIterator[str]:
+    """流式调用，逐段产出文本增量（OpenAI 兼容的 SSE：data: {choices[0].delta.content}）。"""
+    endpoint = completions_url(cfg.base_url)
+    try:
+        await asyncio.to_thread(validate_http_url, endpoint)
+    except UnsafeURLError as exc:
+        raise LLMError(str(exc)) from exc
+
+    payload = {"model": cfg.model, "messages": messages, "temperature": temperature, "stream": True}
+    headers = {"Content-Type": "application/json"}
+    if cfg.api_key:
+        headers["Authorization"] = f"Bearer {cfg.api_key}"
+
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+            async with client.stream("POST", endpoint, json=payload, headers=headers) as resp:
+                if resp.status_code != 200:
+                    body = (await resp.aread()).decode("utf-8", "replace")
+                    raise LLMError(f"模型服务返回 HTTP {resp.status_code}：{body[:500]}")
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    delta = (chunk.get("choices") or [{}])[0].get("delta", {}).get("content")
+                    if isinstance(delta, str) and delta:
+                        yield delta
+    except httpx.HTTPError as exc:
+        raise LLMError(f"无法连接模型服务：{exc.__class__.__name__} {exc}") from exc

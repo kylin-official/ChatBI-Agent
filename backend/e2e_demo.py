@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -27,6 +28,7 @@ import backend.llm as llm
 llm.validate_http_url = lambda url: url
 
 from fastapi import FastAPI  # noqa: E402
+from fastapi.responses import StreamingResponse  # noqa: E402
 from uvicorn.config import Config  # noqa: E402
 from uvicorn.server import Server  # noqa: E402
 
@@ -57,7 +59,18 @@ async def completions(body: dict):
                 "result = agg"
             ),
         }, ensure_ascii=False)
-    return {"choices": [{"message": {"role": "assistant", "content": content}}]}
+    if not body.get("stream"):
+        return {"choices": [{"message": {"role": "assistant", "content": content}}]}
+    return StreamingResponse(_sse_chunks(content), media_type="text/event-stream")
+
+
+async def _sse_chunks(content: str):
+    """把整段内容切成小块按 SSE 吐出，便于在前端观察流式效果。"""
+    for i in range(0, len(content), 6):
+        chunk = {"choices": [{"delta": {"content": content[i:i + 6]}}]}
+        yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+        await asyncio.sleep(0.05)
+    yield "data: [DONE]\n\n"
 
 
 def start_mock() -> Server:
