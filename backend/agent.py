@@ -136,8 +136,12 @@ def _result_for_summary(out: dict) -> str:
 
 
 async def run_chat(cfg: ModelConfig, prep: PreparedData, question: str,
-                   history: list[dict]) -> dict:
-    """一次对话回合。返回 {answer, table|null, charts|null, code|null, error|null}。"""
+                   history: list[dict], *, with_result: bool = False) -> dict:
+    """一次对话回合。返回 {answer, table|null, charts|null, code|null, error|null}。
+
+    with_result=True 时额外返回 result（沙箱结构化输出）与 attempts（代码执行次数），
+    供评测使用；HTTP 接口不传该参数，响应结构保持不变。
+    """
     messages = _plan_messages(prep, history, question)
     plan = parse_plan(await chat_completion(cfg, messages))
 
@@ -146,6 +150,7 @@ async def run_chat(cfg: ModelConfig, prep: PreparedData, question: str,
                 "table": None, "charts": None, "code": None, "error": None}
 
     code = plan.get("code") or ""
+    attempts = 1
     executed = run_in_sandbox(code, prep.sandbox_vars())
     if not executed.get("ok") and executed.get("error"):
         # 自动纠错重试一次：把报错回喂给模型
@@ -157,6 +162,7 @@ async def run_chat(cfg: ModelConfig, prep: PreparedData, question: str,
         plan2 = parse_plan(await chat_completion(cfg, retry_messages))
         if plan2.get("mode") == "code":
             code = plan2.get("code") or code
+            attempts = 2
             executed = run_in_sandbox(code, prep.sandbox_vars())
         elif plan2.get("mode") == "answer" and (plan2.get("answer") or "").strip():
             return {"answer": plan2["answer"].strip(),
@@ -179,5 +185,9 @@ async def run_chat(cfg: ModelConfig, prep: PreparedData, question: str,
             f"问题：{question}\n所用数据：\n{prep.brief()}\n\n执行结果：\n{result_text}"},
     ]
     answer = await chat_completion(cfg, summary_messages)
-    return {"answer": answer.strip(), "table": executed.get("table"),
-            "charts": charts, "code": code, "error": None}
+    out = {"answer": answer.strip(), "table": executed.get("table"),
+           "charts": charts, "code": code, "error": None}
+    if with_result:
+        out["result"] = executed
+        out["attempts"] = attempts
+    return out

@@ -61,6 +61,36 @@ python -m backend.selfcheck_agent
 python -m backend.e2e_demo   # 打开 http://127.0.0.1:8001
 ```
 
+## 评测
+
+用固定数据集 + 参考实现量化「模型生成的代码算得对不对」，30 条用例覆盖聚合、排名、占比、
+时间趋势、缺失值、极值、中位数与出图（`backend/eval_cases.py`）。
+
+```bash
+# 校验参考实现本身可执行（不联网）
+python -m backend.eval --ref
+
+# 用参考实现冒充模型输出，走完整 规划→沙箱→总结 链路，验证评测链路本身（不联网）
+python -m backend.eval --mock
+
+# 真实评测：环境变量或命令行传入模型配置
+CHATBI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1 \
+CHATBI_API_KEY=sk-xxx CHATBI_MODEL=qwen-plus python -m backend.eval
+python -m backend.eval --only s01,u02     # 只跑部分用例
+```
+
+评分口径：
+
+- **执行成功**：模型代码在沙箱里跑通。
+- **结果正确**：沙箱结构化输出与参考实现一致。数值按 1e-6 容差比较，默认忽略行序
+  （排名类用例要求行序一致），标量与 1×1 表格互相兼容，只比取值不比列名。
+- **结论含数**：结论文本里出现参考答案的关键数字（标量必须出现，表格至少出现一个）。
+- **出图**：`expect_chart` 用例必须产出图表。
+
+参考实现用与被测 Agent 相同的沙箱执行，其输出即标准答案，期望值不手写。
+每轮结果写入 `backend/data/eval_report.json`（含模型代码、结论与耗时，便于逐条复盘）。
+注意 `url_guard` 会拒绝 localhost/内网端点，评测需使用公网可达的模型服务。
+
 ## 目录结构
 
 ```
@@ -75,6 +105,9 @@ python -m backend.e2e_demo   # 打开 http://127.0.0.1:8001
 │   ├── url_guard.py      # 出站 URL 安全校验（SSRF 防护）
 │   ├── selfcheck.py      # 后端自检
 │   ├── selfcheck_agent.py# Agent 链路自检（mock 模型）
+│   ├── eval.py           # 评测入口（--ref / --mock / 真实模型）
+│   ├── eval_cases.py     # 30 条评测用例（问题 + 参考实现）
+│   ├── eval_data/        # 评测数据集：sales.csv / users.csv / hr.csv
 │   └── e2e_demo.py       # 端到端演示服务器（测试专用）
 ├── frontend/
 │   ├── index.html        # 聊天页 + 模型配置弹窗
