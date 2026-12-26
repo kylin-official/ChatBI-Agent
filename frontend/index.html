@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <title>ChatBI 数据式对话分析 Agent</title>
-  <link rel="stylesheet" href="css/style.css?v=20261211d" />
+  <link rel="stylesheet" href="css/style.css?v=20261211e" />
 </head>
 <body>
   <div id="app">
@@ -57,6 +57,7 @@
         </div>
         <div class="topbar-right">
           <span id="dataset-badge" class="dataset-badge" hidden></span>
+          <button type="button" id="btn-semantic" class="semantic-btn" title="配置当前会话的业务语义层（YAML）">语义层</button>
           <button type="button" id="model-label" class="model-label" title="点击修改模型设置">未配置模型</button>
           <button type="button" id="btn-settings" class="icon-btn" aria-label="模型设置" title="模型设置">
             <svg class="icon-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -73,7 +74,7 @@
         <div class="drop-box">
           <div class="drop-icon" aria-hidden="true">📂</div>
           <p class="drop-title">松开即可上传数据文件</p>
-          <p class="drop-sub">支持 .csv / .tsv / .txt / .json / .jsonl / .xlsx，单文件最大 20MB</p>
+          <p class="drop-sub">支持 .csv / .tsv / .txt / .json / .jsonl / .xlsx，单文件最大 50MB</p>
         </div>
       </div>
 
@@ -135,6 +136,28 @@
     </form>
   </dialog>
 
+  <dialog id="semantic-dialog" class="modal-dialog" aria-labelledby="semantic-title" closedby="any">
+    <form id="semantic-form" class="modal modal-wide" method="dialog" novalidate>
+      <div class="modal-head">
+        <h2 id="semantic-title">业务语义层配置（YAML）</h2>
+        <button type="button" id="btn-semantic-x" class="modal-x-btn" aria-label="关闭语义层配置">✕</button>
+      </div>
+      <p class="modal-hint">定义指标公式、业务同义词、默认时间列与字段别名，自动注入分析规划 Prompt 统一计算口径。</p>
+      <div class="semantic-toolbar">
+        <button type="button" id="btn-semantic-template" class="ghost-btn">填入示例模板</button>
+        <button type="button" id="btn-semantic-clear" class="ghost-btn">清空</button>
+      </div>
+      <label for="semantic-yaml">YAML 内容
+        <textarea id="semantic-yaml" class="semantic-textarea scroller" rows="12" spellcheck="false" placeholder="metrics:&#10;  - name: 客单价&#10;    formula: SUM(销售额) / COUNT(DISTINCT 订单ID)"></textarea>
+      </label>
+      <p id="semantic-error" class="modal-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="button" id="btn-close-semantic" class="ghost-btn">取消</button>
+        <button type="submit" id="btn-save-semantic" class="primary-btn">保存语义层</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="chart-lightbox" class="lightbox-dialog" aria-label="图表大图预览" closedby="any">
     <div class="lightbox-box">
       <div class="lightbox-head">
@@ -150,6 +173,7 @@
     </div>
   </dialog>
 
-  <script src="js/app.js?v=20261211d"></script>
+  <script src="vendor/echarts.min.js?v=6.1.0"></script>
+  <script src="js/app.js?v=20261211e"></script>
 </body>
 </html>

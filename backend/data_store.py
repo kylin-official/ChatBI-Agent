@@ -4,14 +4,20 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
+import shutil
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 
 ALLOWED_EXTENSIONS = {".csv", ".tsv", ".txt", ".json", ".jsonl", ".ndjson", ".xlsx"}
-MAX_ROWS = 200_000  # P0 上限，防止超大文件拖垮内存
+MAX_ROWS = 2_000_000  # DuckDB + Parquet 落盘后支持百万级行数据
+DATASETS_DIR = Path(__file__).resolve().parent / "data" / "datasets"
+_SAFE_ID_RE = re.compile(r"^[0-9a-zA-Z_-]{1,64}$")
 
 _SAMPLES = 3
 _MAX_ENUM_VALUES = 20  # 唯一值不超过该数时，把全部取值告诉模型
@@ -31,17 +37,47 @@ class DataParseError(ValueError):
 class Dataset:
     dataset_id: str
     name: str
-    df: pd.DataFrame
+    df: pd.DataFrame | None
     columns: list[dict] = field(default_factory=list)
     note: str = ""
-    payload: str | None = None  # 传给沙箱的 JSON 缓存，同一数据集多轮复用
+    dtypes: list[str] = field(default_factory=list)
+    parquet_path: Path | None = None
+    payload: str | None = None  # 兼容旧路径：传给沙箱的 JSON 缓存
+    rows: int = 0
+    cols: int = 0
+
+    def __post_init__(self) -> None:
+        if self.df is not None:
+            self.rows = int(self.df.shape[0])
+            self.cols = int(self.df.shape[1])
+            if not self.dtypes:
+                self.dtypes = [str(dt) for dt in self.df.dtypes]
+
+    def ensure_df(self) -> pd.DataFrame:
+        if self.df is None and self.parquet_path and self.parquet_path.exists():
+            con = duckdb.connect(":memory:")
+            try:
+                loaded = con.execute(
+                    "SELECT * FROM read_parquet(?)", [str(self.parquet_path)]
+                ).df()
+            finally:
+                con.close()
+            for i, dt in enumerate(self.dtypes):
+                if dt == "category" and i < len(loaded.columns):
+                    try:
+                        loaded.isetitem(i, loaded.iloc[:, i].astype("category"))
+                    except Exception:
+                        pass
+            self.df = loaded
+        assert self.df is not None
+        return self.df
 
     def summary(self) -> dict:
         return {
             "dataset_id": self.dataset_id,
             "name": self.name,
-            "rows": int(self.df.shape[0]),
-            "cols": int(self.df.shape[1]),
+            "rows": self.rows,
+            "cols": self.cols,
             "columns": self.columns,
             "note": self.note,
         }
@@ -244,7 +280,7 @@ def parse_upload_detailed(filename: str, raw: bytes) -> tuple[pd.DataFrame, str]
     if df.empty:
         raise DataParseError("解析结果为空表。")
     if len(df) > MAX_ROWS:
-        raise DataParseError(f"数据行数超过 P0 上限 {MAX_ROWS}，请先聚合或拆分。")
+        raise DataParseError(f"数据行数超过上限 {MAX_ROWS}，请先聚合或拆分。")
     return df, note
 
 
@@ -252,33 +288,137 @@ def parse_upload(filename: str, raw: bytes) -> pd.DataFrame:
     return parse_upload_detailed(filename, raw)[0]
 
 
+def _write_parquet(df: pd.DataFrame, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.register("_upload_df", df)
+        con.execute("COPY _upload_df TO ? (FORMAT PARQUET)", [str(target)])
+    finally:
+        con.close()
+
+
 class DatasetStore:
-    def __init__(self) -> None:
+    def __init__(self, base_dir: Path | None = None) -> None:
         self._sessions: dict[str, dict[str, Dataset]] = {}
+        self._base_dir = base_dir
+        self._lock = threading.RLock()
+
+    @property
+    def base_dir(self) -> Path:
+        return self._base_dir if self._base_dir is not None else DATASETS_DIR
+
+    def _session_dir(self, session_id: str) -> Path:
+        if _SAFE_ID_RE.match(session_id):
+            return self.base_dir / session_id
+        return self.base_dir / uuid.uuid5(uuid.NAMESPACE_OID, session_id).hex
+
+    def _save_manifest(self, session_id: str) -> None:
+        sdir = self._session_dir(session_id)
+        items = self._sessions.get(session_id, {})
+        if not items:
+            manifest = sdir / "manifest.json"
+            if manifest.exists():
+                manifest.unlink()
+            return
+        sdir.mkdir(parents=True, exist_ok=True)
+        payload = [
+            {
+                "dataset_id": ds.dataset_id,
+                "name": ds.name,
+                "rows": ds.rows,
+                "cols": ds.cols,
+                "columns": ds.columns,
+                "dtypes": ds.dtypes,
+                "note": ds.note,
+                "parquet_file": ds.parquet_path.name if ds.parquet_path else "",
+            }
+            for ds in items.values()
+        ]
+        (sdir / "manifest.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def _load_session(self, session_id: str) -> dict[str, Dataset]:
+        if session_id in self._sessions:
+            return self._sessions[session_id]
+        sdir = self._session_dir(session_id)
+        manifest = sdir / "manifest.json"
+        if not manifest.exists():
+            return {}
+        try:
+            records = json.loads(manifest.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        loaded: dict[str, Dataset] = {}
+        for rec in records:
+            did = rec.get("dataset_id")
+            pfile = rec.get("parquet_file") or ""
+            ppath = (sdir / pfile) if pfile else None
+            if not did or not ppath or not ppath.exists():
+                continue
+            loaded[did] = Dataset(
+                dataset_id=did,
+                name=rec.get("name", ""),
+                df=None,
+                columns=rec.get("columns") or [],
+                note=rec.get("note", ""),
+                dtypes=rec.get("dtypes") or [],
+                parquet_path=ppath,
+                rows=int(rec.get("rows") or 0),
+                cols=int(rec.get("cols") or 0),
+            )
+        if loaded:
+            self._sessions[session_id] = loaded
+        return loaded
 
     def add(self, session_id: str, filename: str, raw: bytes) -> Dataset:
         df, note = parse_upload_detailed(filename, raw)
+        dataset_id = uuid.uuid4().hex[:12]
+        ppath = self._session_dir(session_id) / f"{dataset_id}.parquet"
+        _write_parquet(df, ppath)
         dataset = Dataset(
-            dataset_id=uuid.uuid4().hex[:12],
+            dataset_id=dataset_id,
             name=filename,
             df=df,
             columns=_describe(df),
             note=note,
+            parquet_path=ppath,
         )
-        self._sessions.setdefault(session_id, {})[dataset.dataset_id] = dataset
+        with self._lock:
+            self._load_session(session_id)
+            self._sessions.setdefault(session_id, {})[dataset.dataset_id] = dataset
+            self._save_manifest(session_id)
         return dataset
 
     def get(self, session_id: str, dataset_id: str) -> Dataset | None:
-        return self._sessions.get(session_id, {}).get(dataset_id)
+        with self._lock:
+            return self._load_session(session_id).get(dataset_id)
 
     def list(self, session_id: str) -> list[dict]:
-        return [ds.summary() for ds in self._sessions.get(session_id, {}).values()]
+        with self._lock:
+            return [ds.summary() for ds in self._load_session(session_id).values()]
 
     def remove(self, session_id: str, dataset_id: str) -> bool:
-        return self._sessions.get(session_id, {}).pop(dataset_id, None) is not None
+        with self._lock:
+            items = self._load_session(session_id)
+            ds = items.pop(dataset_id, None)
+            if ds is None:
+                return False
+            if ds.parquet_path and ds.parquet_path.exists():
+                try:
+                    ds.parquet_path.unlink()
+                except OSError:
+                    pass
+            self._save_manifest(session_id)
+            return True
 
     def clear_session(self, session_id: str) -> None:
-        self._sessions.pop(session_id, None)
+        with self._lock:
+            self._sessions.pop(session_id, None)
+            sdir = self._session_dir(session_id)
+            if sdir.exists():
+                shutil.rmtree(sdir, ignore_errors=True)
 
 
 store = DatasetStore()

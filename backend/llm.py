@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import httpx
 
@@ -27,17 +29,46 @@ class ModelConfig:
     model: str
 
     @classmethod
+    def from_server_env(cls) -> "ModelConfig | None":
+        base_url = os.environ.get("CHATBI_BASE_URL", "").strip()
+        api_key = os.environ.get("CHATBI_API_KEY", "").strip()
+        model = os.environ.get("CHATBI_MODEL", "").strip()
+        if base_url and model:
+            return cls(base_url=base_url, api_key=api_key, model=model)
+        return None
+
+    @classmethod
     def from_dict(cls, raw: dict) -> "ModelConfig":
-        cfg = cls(
-            base_url=(raw or {}).get("base_url", "").strip(),
-            api_key=(raw or {}).get("api_key", "").strip(),
-            model=(raw or {}).get("model", "").strip(),
-        )
+        raw = raw or {}
+        server_cfg = cls.from_server_env()
+        base_url = str(raw.get("base_url") or "").strip()
+        api_key = str(raw.get("api_key") or "").strip()
+        model = str(raw.get("model") or "").strip()
+
+        if server_cfg is not None:
+            if not base_url:
+                base_url = server_cfg.base_url
+            if not model:
+                model = server_cfg.model
+            # 客户端未填 api_key 且使用服务端同源端点时，自动使用服务端托管密钥
+            if not api_key and base_url.rstrip("/") == server_cfg.base_url.rstrip("/"):
+                api_key = server_cfg.api_key
+
+        cfg = cls(base_url=base_url, api_key=api_key, model=model)
         if not cfg.base_url:
-            raise LLMError("缺少模型 Base URL，请先在设置中配置。")
+            raise LLMError("缺少模型 Base URL，请先在设置中配置（或由服务端配置 CHATBI_BASE_URL）。")
         if not cfg.model:
-            raise LLMError("缺少模型名称，请先在设置中配置。")
+            raise LLMError("缺少模型名称，请先在设置中配置（或由服务端配置 CHATBI_MODEL）。")
         return cfg
+
+
+def server_config_status() -> dict:
+    """返回服务端模型托管状态（绝不返回 api_key）。"""
+    cfg = ModelConfig.from_server_env()
+    if cfg is None:
+        return {"server_configured": False, "model": "", "base_url_host": ""}
+    host = urlparse(cfg.base_url).netloc or cfg.base_url
+    return {"server_configured": True, "model": cfg.model, "base_url_host": host}
 
 
 def completions_url(base_url: str) -> str:

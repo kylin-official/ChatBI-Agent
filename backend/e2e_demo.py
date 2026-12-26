@@ -43,6 +43,8 @@ async def completions(body: dict):
                         if m.get("role") == "system")
     if "请基于执行结果" in systems:
         content = "根据执行结果：北京销售额合计最高（40），上海为 20。已生成柱状图供查看。"
+    elif "追问推荐器" in systems:
+        content = json.dumps(["按月份看销售额趋势", "哪个城市占比最高"], ensure_ascii=False)
     elif "会话标题生成器" in systems:
         content = "各城市销售额与图表分析"
     else:
@@ -50,12 +52,13 @@ async def completions(body: dict):
             "mode": "code",
             "reason": "按城市汇总销售额并绘制柱状图",
             "code": (
-                "import matplotlib.pyplot as plt\n"
                 "agg = df_1.groupby('城市')['销售额'].sum().sort_values(ascending=False)\n"
-                "plt.figure(figsize=(5,3))\n"
-                "plt.bar(agg.index, agg.values, color='#2f6bff')\n"
-                "plt.title('各城市销售额合计')\n"
-                "plt.ylabel('销售额')\n"
+                "chart_spec = {\n"
+                "    'title': {'text': '各城市销售额合计'},\n"
+                "    'xAxis': {'type': 'category', 'data': [str(i) for i in agg.index]},\n"
+                "    'yAxis': {'type': 'value'},\n"
+                "    'series': [{'type': 'bar', 'data': [float(v) for v in agg.values]}],\n"
+                "}\n"
                 "result = agg"
             ),
         }, ensure_ascii=False)

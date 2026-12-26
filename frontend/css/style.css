@@ -835,6 +835,40 @@ button, input, textarea {
   font-size: 12px;
   margin: 6px 2px 0;
 }
+.table-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.table-export-btn {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.table-export-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+/* ============ 追问建议 ============ */
+.suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.suggestion-chip {
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--text);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12.8px;
+  cursor: pointer;
+  text-align: left;
+}
+.suggestion-chip:hover { border-color: var(--accent); color: var(--accent); }
 
 /* ============ 图表卡片 ============ */
 .chart-card {
@@ -859,7 +893,8 @@ button, input, textarea {
 }
 .chart-actions { display: flex; align-items: center; gap: 6px; }
 .chart-zoom-btn,
-.chart-dl {
+.chart-dl,
+.chart-dl-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -875,11 +910,17 @@ button, input, textarea {
   transition: background-color .14s ease, border-color .14s ease;
 }
 .chart-zoom-btn:hover,
-.chart-dl:hover { background: var(--accent-soft); border-color: var(--accent); }
+.chart-dl:hover,
+.chart-dl-btn:hover { background: var(--accent-soft); border-color: var(--accent); }
 .chart-img-wrap {
   background: #ffffff;
   padding: 8px;
   text-align: center;
+}
+.chart-canvas {
+  background: #ffffff;
+  padding: 8px;
+  height: 340px;
 }
 .chart-card img {
   display: block;
@@ -1289,4 +1330,70 @@ dialog::backdrop {
     box-shadow: var(--shadow);
   }
   .sidebar.open { transform: translateX(0); }
+}
+
+/* ============ 语义层配置 & 歧义反问选项 ============ */
+.semantic-btn {
+  border: 1px solid var(--border);
+  background: var(--panel-soft);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color .14s ease, color .14s ease, background-color .14s ease;
+}
+.semantic-btn:hover { border-color: var(--accent); color: var(--accent); }
+.semantic-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.modal-wide { width: min(600px, 94vw); }
+.semantic-toolbar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.semantic-textarea {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-family: Consolas, ui-monospace, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+  background: var(--panel);
+  resize: vertical;
+  outline: none;
+}
+.semantic-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+.clarify-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.clarify-chip {
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+.clarify-chip:hover {
+  background: var(--accent);
+  color: var(--user-bubble-text);
 }

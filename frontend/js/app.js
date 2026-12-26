@@ -5,6 +5,7 @@
   const LS_CONFIG_KEY = 'chatbi.config';
   const LS_SESSION_KEY = 'chatbi.session';
   const LS_THEME_KEY = 'chatbi.theme';
+  const LS_CLIENT_KEY = 'chatbi.client';
 
   // 主流模型服务商（OpenAI 兼容端点，2026 年 9–12 月最新模型）；选择后 Base URL 与模型候选联动。
   const PROVIDERS = [
@@ -36,26 +37,39 @@
 
   // ---------- 状态 ----------
   let config = loadConfig();
-  function newSessionId() {
+  function randomId() {
     if (self.crypto && crypto.randomUUID) return crypto.randomUUID();
     if (self.crypto && crypto.getRandomValues) {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
-      return 's-' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
     }
-    return 's-' + Date.now().toString(36) + '-' + Math.floor(performance.now()).toString(36);
+    return Date.now().toString(16) + Math.floor(performance.now()).toString(16);
   }
+  // 匿名 client id：后端按它隔离会话与数据集，不做身份认证
+  let clientId = localStorage.getItem(LS_CLIENT_KEY) || '';
+  if (!clientId) {
+    clientId = randomId();
+    localStorage.setItem(LS_CLIENT_KEY, clientId);
+  }
+  function newSessionId() { return 's-' + randomId(); }
   let sessionId = localStorage.getItem(LS_SESSION_KEY) || '';
   if (!sessionId) {
     sessionId = newSessionId();
     localStorage.setItem(LS_SESSION_KEY, sessionId);
   }
   const datasets = [];   // [{dataset_id, name, rows, cols}] 当前会话
-  let history = [];      // [{role, content}] 仅文字，供模型规划用
+  const tableStore = new Map();  // 结果表导出用：id -> {columns, rows}
+  let tableSeq = 0;
+  const specStore = new Map();   // 交互式图表：id -> ECharts option
+  let specSeq = 0;
+  const chartInstances = new Map();  // 容器元素 -> ECharts 实例
   let busy = false;
   let uploading = false;
   let switchSeq = 0;     // 防止快速切换会话时的竞态覆盖
   let requireSettingsSave = false;
-  let sessions = [];     // 侧边栏历史会话列表（服务端 SQLite）
+  let serverConfigStatus = { server_configured: false, model: '', base_url_host: '' };
+  let semanticTemplate = '';
+  let sessions = [];     // 侧边栏历史会话列表（服务端 PostgreSQL）
 
   // ---------- DOM ----------
   const $ = (id) => document.getElementById(id);
@@ -80,6 +94,11 @@
     lightbox: $('chart-lightbox'), lightboxImg: $('lightbox-img'),
     lightboxTitle: $('lightbox-title'), lightboxDl: $('lightbox-dl'),
     lightboxClose: $('lightbox-close'),
+    semanticBtn: $('btn-semantic'), semanticDialog: $('semantic-dialog'),
+    semanticForm: $('semantic-form'), semanticYaml: $('semantic-yaml'),
+    semanticError: $('semantic-error'), semanticClose: $('btn-close-semantic'),
+    semanticX: $('btn-semantic-x'), semanticTemplate: $('btn-semantic-template'),
+    semanticClear: $('btn-semantic-clear'),
   };
 
   const WELCOME_HTML = `
@@ -96,7 +115,7 @@
         </div>
       </div>
       <div class="welcome-caps">
-        <span class="cap-pill">Pandas 沙箱计算</span>
+        <span class="cap-pill">DuckDB + Pandas 沙箱</span>
         <span class="cap-pill">自动生成可视化图表</span>
         <span class="cap-pill">报错自动纠错重试</span>
       </div>
@@ -114,7 +133,7 @@
           <span>“按月份统计趋势变化，找出表现最好的前三个月”</span>
         </button>
       </div>
-      <p class="welcome-drop-hint">CSV / TSV / TXT 自动识别逗号、分号、制表符分隔与 UTF-8 / GBK 编码；支持四种 JSON 结构与 JSON Lines；单文件上限 20MB</p>
+      <p class="welcome-drop-hint">CSV / TSV / TXT 自动识别逗号、分号、制表符分隔与 UTF-8 / GBK 编码；支持四种 JSON 结构、JSON Lines 与 Excel (.xlsx)；单文件上限 50MB</p>
     </section>`;
 
   // ---------- 工具 ----------
@@ -235,7 +254,9 @@
   }
 
   async function api(path, options) {
-    const resp = await fetch(path, options);
+    const opts = Object.assign({}, options);
+    opts.headers = Object.assign({ 'X-Client-Id': clientId }, options && options.headers);
+    const resp = await fetch(path, opts);
     if (!resp.ok) {
       let detail = 'HTTP ' + resp.status;
       try {
@@ -418,16 +439,72 @@
   els.modelLabel.addEventListener('click', () => openSettings(false));
 
   function updateModelLabel() {
-    if (!config || !config.model) {
-      els.modelLabel.textContent = '未配置模型';
-      els.modelLabel.classList.add('unconfigured');
+    if (config && config.model) {
+      let host = '';
+      try { host = new URL(config.base_url).host; } catch { host = config.base_url || ''; }
+      els.modelLabel.textContent = host ? `${config.model} · ${host}` : config.model;
+      els.modelLabel.classList.remove('unconfigured');
       return;
     }
-    let host = '';
-    try { host = new URL(config.base_url).host; } catch { host = config.base_url || ''; }
-    els.modelLabel.textContent = host ? `${config.model} · ${host}` : config.model;
-    els.modelLabel.classList.remove('unconfigured');
+    if (serverConfigStatus.server_configured) {
+      els.modelLabel.textContent = `服务端托管 · ${serverConfigStatus.model}`;
+      els.modelLabel.classList.remove('unconfigured');
+      return;
+    }
+    els.modelLabel.textContent = '未配置模型';
+    els.modelLabel.classList.add('unconfigured');
   }
+
+  // ---------- 业务语义层（YAML） ----------
+  async function refreshSemanticStatus() {
+    try {
+      const data = await api(`/api/semantic/${encodeURIComponent(sessionId)}`);
+      semanticTemplate = data.template || '';
+      els.semanticBtn.classList.toggle('active', !!data.configured);
+      return data;
+    } catch {
+      els.semanticBtn.classList.remove('active');
+      return { yaml: '', template: semanticTemplate, configured: false };
+    }
+  }
+  async function openSemantic() {
+    els.semanticError.hidden = true;
+    const data = await refreshSemanticStatus();
+    els.semanticYaml.value = data.yaml || '';
+    if (!els.semanticDialog.open) els.semanticDialog.showModal();
+    els.semanticYaml.focus();
+  }
+  function closeSemantic() {
+    if (els.semanticDialog.open) els.semanticDialog.close();
+  }
+  enableDialogLightDismissFallback(els.semanticDialog, () => true);
+  els.semanticBtn.addEventListener('click', openSemantic);
+  els.semanticClose.addEventListener('click', closeSemantic);
+  els.semanticX.addEventListener('click', closeSemantic);
+  els.semanticTemplate.addEventListener('click', () => {
+    els.semanticYaml.value = semanticTemplate || '';
+    els.semanticError.hidden = true;
+  });
+  els.semanticClear.addEventListener('click', () => {
+    els.semanticYaml.value = '';
+    els.semanticError.hidden = true;
+  });
+  els.semanticForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    els.semanticError.hidden = true;
+    try {
+      const res = await api(`/api/semantic/${encodeURIComponent(sessionId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ yaml: els.semanticYaml.value }),
+      });
+      els.semanticBtn.classList.toggle('active', !!res.configured);
+      closeSemantic();
+    } catch (err) {
+      els.semanticError.textContent = err.message;
+      els.semanticError.hidden = false;
+    }
+  });
 
   // ---------- 大图预览 Lightbox ----------
   function openLightbox(url, title) {
@@ -473,7 +550,7 @@
       x.addEventListener('click', async () => {
         try {
           await api(`/api/datasets/${encodeURIComponent(sessionId)}/${encodeURIComponent(ds.dataset_id)}`, { method: 'DELETE' });
-        } catch { /* 服务端可能已重启，直接本地移除 */ }
+        } catch { /* 数据集可能已被服务端移除，直接本地清理 */ }
         const idx = datasets.indexOf(ds);
         if (idx !== -1) datasets.splice(idx, 1);
         renderChips();
@@ -496,8 +573,8 @@
           addMessage('agent error', '<p>仅支持 .csv / .tsv / .txt / .json / .jsonl / .ndjson / .xlsx 文件：「' + escapeHtml(file.name) + '」已忽略。</p>');
           continue;
         }
-        if (file.size > 20 * 1024 * 1024) {
-          addMessage('agent error', '<p>「' + escapeHtml(file.name) + '」超过 20MB 上限。</p>');
+        if (file.size > 50 * 1024 * 1024) {
+          addMessage('agent error', '<p>「' + escapeHtml(file.name) + '」超过 50MB 上限。</p>');
           continue;
         }
         const form = new FormData();
@@ -555,6 +632,8 @@
   // ---------- 结果渲染 ----------
   function renderTable(table) {
     if (!table || !Array.isArray(table.columns)) return '';
+    const tableId = 'tbl-' + (++tableSeq);
+    tableStore.set(tableId, { columns: table.columns, rows: table.rows || [] });
     const wrapper = document.createElement('div');
     wrapper.className = 'table-wrapper scroller';
     wrapper.tabIndex = 0;
@@ -587,6 +666,18 @@
     wrapper.appendChild(tbl);
 
     const holder = document.createElement('div');
+    const bar = document.createElement('div');
+    bar.className = 'table-actions';
+    for (const [fmt, label] of [['csv', '导出 CSV'], ['xlsx', '导出 Excel']]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'table-export-btn';
+      btn.dataset.tableId = tableId;
+      btn.dataset.format = fmt;
+      btn.textContent = label;
+      bar.appendChild(btn);
+    }
+    holder.appendChild(bar);
     holder.appendChild(wrapper);
     if (table.truncated) {
       const note = document.createElement('p');
@@ -596,6 +687,104 @@
     }
     return holder.innerHTML;
   }
+
+  function renderSuggestions(items) {
+    if (!Array.isArray(items) || !items.length) return '';
+    let html = '<div class="suggestions" aria-label="追问建议">';
+    for (const s of items) {
+      if (typeof s !== 'string' || !s.trim()) continue;
+      html += `<button type="button" class="suggestion-chip" data-prompt="${escapeHtml(s)}">${escapeHtml(s)}</button>`;
+    }
+    return html + '</div>';
+  }
+
+  async function exportTable(tableId, format) {
+    const table = tableStore.get(tableId);
+    if (!table) return;
+    try {
+      const resp = await fetch('/api/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': clientId },
+        body: JSON.stringify({ table, format }),
+      });
+      if (!resp.ok) {
+        let detail = 'HTTP ' + resp.status;
+        try { detail = (await resp.json()).detail || detail; } catch { /* 保留默认 */ }
+        throw new Error(detail);
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `result.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      addMessage('agent error', '<p>导出失败：' + escapeHtml(e.message) + '</p>');
+    }
+  }
+
+  // ---------- 交互式图表（ECharts，spec 由沙箱产出） ----------
+  function renderSpecs(specs) {
+    if (!Array.isArray(specs) || !specs.length) return '';
+    let html = '';
+    let n = 0;
+    specs.forEach((spec) => {
+      if (!spec || typeof spec !== 'object' || !Array.isArray(spec.series) || !spec.series.length) return;
+      n += 1;
+      const id = 'spec-' + (++specSeq);
+      specStore.set(id, spec);
+      const title = spec.title && typeof spec.title.text === 'string' && spec.title.text.trim()
+        ? spec.title.text.trim() : `交互图表 ${n}`;
+      html += `<figure class="chart-card">
+        <figcaption>
+          <span>${escapeHtml(title)}</span>
+          <span class="chart-actions">
+            <button type="button" class="chart-dl-btn" data-spec-id="${id}">⬇ 下载</button>
+          </span>
+        </figcaption>
+        <div class="chart-canvas" data-spec-id="${id}"></div>
+      </figure>`;
+    });
+    return html;
+  }
+
+  function mountCharts(root) {
+    for (const [el, chart] of chartInstances) {
+      if (!el.isConnected) { chart.dispose(); chartInstances.delete(el); }
+    }
+    if (!window.echarts || !root) return;
+    root.querySelectorAll('.chart-canvas[data-spec-id]').forEach((el) => {
+      if (chartInstances.has(el)) return;
+      const spec = specStore.get(el.dataset.specId);
+      if (!spec) return;
+      try {
+        const chart = window.echarts.init(el);
+        chart.setOption(spec, true);
+        chartInstances.set(el, chart);
+      } catch (e) {
+        el.textContent = '图表渲染失败：' + e.message;
+      }
+    });
+  }
+
+  function downloadSpec(specId) {
+    const el = els.messages.querySelector(`.chart-canvas[data-spec-id="${specId}"]`);
+    const chart = el && chartInstances.get(el);
+    if (!chart) return;
+    const a = document.createElement('a');
+    a.href = chart.getDataURL({ type: 'png', pixelRatio: 2, backgroundColor: '#ffffff' });
+    a.download = `chart-${specId}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  window.addEventListener('resize', () => {
+    for (const chart of chartInstances.values()) chart.resize();
+  });
 
   function renderCharts(charts) {
     if (!Array.isArray(charts) || !charts.length) return '';
@@ -621,10 +810,23 @@
     return html;
   }
 
+  function renderClarifyOptions(options) {
+    if (!Array.isArray(options) || !options.length) return '';
+    let html = '<div class="clarify-options" aria-label="澄清选项">';
+    for (const opt of options) {
+      if (typeof opt !== 'string' || !opt.trim()) continue;
+      html += `<button type="button" class="clarify-chip" data-clarify="${escapeHtml(opt)}">${escapeHtml(opt)}</button>`;
+    }
+    return html + '</div>';
+  }
+
   function renderAgentResult(res) {
     let html = mdLite(res.answer || '（无回答）');
+    html += renderClarifyOptions(res.clarify_options);
+    html += renderSpecs(res.specs);
     html += renderCharts(res.charts);
     if (res.table) html += renderTable(res.table);
+    html += renderSuggestions(res.suggestions);
     if (res.code) {
       html += `<details>
         <summary>查看执行代码</summary>
@@ -640,13 +842,34 @@
     return html;
   }
 
-  // 消息区事件委托：复制代码、图表放大、欢迎页示例提问点击
+  // 消息区事件委托：复制代码、图表放大、导出表格、示例与追问建议/澄清点击
   els.messages.addEventListener('click', async (e) => {
-    const promptBtn = e.target.closest('.prompt-card');
+    const clarifyBtn = e.target.closest('.clarify-chip');
+    if (clarifyBtn && clarifyBtn.dataset.clarify) {
+      if (busy) return;
+      els.input.value = clarifyBtn.dataset.clarify;
+      syncTextareaHeight();
+      send();
+      return;
+    }
+
+    const promptBtn = e.target.closest('.prompt-card, .suggestion-chip');
     if (promptBtn && promptBtn.dataset.prompt) {
       els.input.value = promptBtn.dataset.prompt;
       syncTextareaHeight();
       els.input.focus();
+      return;
+    }
+
+    const exportBtn = e.target.closest('.table-export-btn');
+    if (exportBtn && exportBtn.dataset.tableId) {
+      exportTable(exportBtn.dataset.tableId, exportBtn.dataset.format || 'csv');
+      return;
+    }
+
+    const specDlBtn = e.target.closest('.chart-dl-btn');
+    if (specDlBtn && specDlBtn.dataset.specId) {
+      downloadSpec(specDlBtn.dataset.specId);
       return;
     }
 
@@ -766,10 +989,11 @@
 
   function clearThread() {
     els.messages.innerHTML = WELCOME_HTML;
+    mountCharts(null);
   }
 
   async function switchSession(id) {
-    if (id === sessionId && history.length) return;
+    if (id === sessionId && els.messages.querySelector('.msg')) return;
     const seq = ++switchSeq;
     sessionId = id;
     localStorage.setItem(LS_SESSION_KEY, sessionId);
@@ -780,24 +1004,24 @@
     try {
       const detail = await api(`/api/sessions/${encodeURIComponent(id)}`);
       if (seq !== switchSeq) return;
-      history = [];
       for (const m of detail.messages || []) {
         if (m.role === 'user') {
           addMessage('user', mdLite(m.content));
-          history.push({ role: 'user', content: m.content });
         } else if (m.role === 'assistant') {
           const meta = m.meta || {};
           addMessage('agent', renderAgentResult({
-            answer: m.content, table: meta.table, charts: meta.charts, code: meta.code,
+            answer: m.content, table: meta.table, charts: meta.charts, specs: meta.specs,
+            code: meta.code, suggestions: meta.suggestions, clarify_options: meta.clarify_options,
           }));
-          history.push({ role: 'assistant', content: m.content });
         }
       }
+      mountCharts(els.messages);
       if (!(detail.messages || []).length) clearThread();
       const ds = await api(`/api/datasets/${encodeURIComponent(id)}`);
       if (seq !== switchSeq) return;
       datasets.push(...(ds.datasets || []));
       renderChips();
+      refreshSemanticStatus();
     } catch (e) {
       if (seq !== switchSeq) return;
       addMessage('agent error', '<p>加载历史会话失败：' + escapeHtml(e.message) + '</p>');
@@ -809,11 +1033,11 @@
     switchSeq += 1;
     sessionId = newSessionId();
     localStorage.setItem(LS_SESSION_KEY, sessionId);
-    history = [];
     datasets.length = 0;
     renderChips();
     clearThread();
     renderSessionList();
+    refreshSemanticStatus();
     setSidebarOpen(false);
     els.input.focus();
   }
@@ -892,7 +1116,7 @@
     if (busy) return;
     const question = els.input.value.trim();
     if (!question) return;
-    if (!config || !config.base_url || !config.model) {
+    if ((!config || !config.base_url || !config.model) && !serverConfigStatus.server_configured) {
       openSettings(true);
       return;
     }
@@ -908,12 +1132,11 @@
     try {
       const resp = await fetch('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': clientId },
         body: JSON.stringify({
-          config,
+          config: config || {},
           session_id: sessionId,
           message: question,
-          history: history.slice(-12),
           dataset_ids: datasets.map((d) => d.dataset_id),
         }),
       });
@@ -935,12 +1158,15 @@
 
       let answer = '';
       let final = null;
+      let suggestions = [];
       const handleEvent = (ev) => {
         if (ev.type === 'plan') {
           statusEl.textContent = ev.reason ? '思路：' + ev.reason : '正在执行代码…';
         } else if (ev.type === 'result') {
           statusEl.textContent = '已得到结果，正在生成结论…';
-          extrasEl.innerHTML = renderCharts(ev.charts) + (ev.table ? renderTable(ev.table) : '');
+          extrasEl.innerHTML = renderSpecs(ev.specs) + renderCharts(ev.charts)
+            + (ev.table ? renderTable(ev.table) : '');
+          mountCharts(extrasEl);
           scrollMessagesToBottom();
         } else if (ev.type === 'delta') {
           answer += ev.text;
@@ -948,6 +1174,8 @@
           scrollMessagesToBottom();
         } else if (ev.type === 'done') {
           final = ev;
+        } else if (ev.type === 'suggestions') {
+          suggestions = ev.items || [];
         } else if (ev.type === 'title') {
           refreshSessionList();
         } else if (ev.type === 'error') {
@@ -972,9 +1200,8 @@
       }
 
       if (!final) throw new Error('连接中断，没有收到完整结果。');
-      typing.innerHTML = renderAgentResult(final);
-      history.push({ role: 'user', content: question });
-      history.push({ role: 'assistant', content: final.answer || '' });
+      typing.innerHTML = renderAgentResult(Object.assign({}, final, { suggestions }));
+      mountCharts(typing);
       refreshSessionList();
     } catch (e) {
       const msgEl = typing.closest('.msg');
@@ -1006,10 +1233,17 @@
   renderThemePopup();
   applyTheme(localStorage.getItem(LS_THEME_KEY) || 'classic');
   (async () => {
+    try {
+      serverConfigStatus = await api('/api/config/status');
+    } catch { /* 保持默认未配置 */ }
+    updateModelLabel();
+    if ((!config || !config.base_url || !config.model) && !serverConfigStatus.server_configured) {
+      openSettings(true);
+    } else {
+      els.input.focus();
+    }
     await refreshSessionList();
     if (sessions.some((s) => s.id === sessionId)) switchSession(sessionId);
-    else { history = []; datasets.length = 0; renderChips(); }
+    else { datasets.length = 0; renderChips(); refreshSemanticStatus(); }
   })();
-  if (!config || !config.base_url || !config.model) openSettings(true);
-  else els.input.focus();
 })();

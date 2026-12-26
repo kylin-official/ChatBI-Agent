@@ -207,7 +207,7 @@ def run_eval(cases: list[dict], cfg: ModelConfig | None, mock: bool) -> int:
         exec_ok = bool(result_payload and result_payload.get("ok")) and not res.get("error")
         result_ok, reason = compare(ref_payload, result_payload, bool(case.get("ordered")))
         answer_ok = None if mock else answer_mentions(res.get("answer", ""), ref_payload)
-        chart_ok = bool(res.get("charts")) if case.get("expect_chart") else None
+        chart_ok = bool(res.get("charts") or res.get("specs")) if case.get("expect_chart") else None
         records.append({
             "id": case["id"], "dataset": case["dataset"], "question": case["question"],
             "exec_ok": exec_ok, "result_ok": result_ok, "answer_ok": answer_ok,
